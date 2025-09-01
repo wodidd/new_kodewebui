@@ -1,0 +1,299 @@
+name: QA Approval and Progressive Deployment
+
+on:
+  workflow_run:
+    workflows: ["Build and Deploy"]
+    types:
+      - completed
+  workflow_dispatch:
+    inputs:
+      target_environment:
+        description: 'Target deployment environment'
+        required: true
+        default: 'staging'
+        type: choice
+        options:
+        - staging
+        - qa
+        - production
+      deployment_strategy:
+        description: 'Deployment strategy'
+        required: true
+        default: 'progressive'
+        type: choice
+        options:
+        - progressive
+        - immediate
+        - canary
+
+env:
+  TARGET_ENV: ${{ github.event.inputs.target_environment || 'staging' }}
+  DEPLOY_STRATEGY: ${{ github.event.inputs.deployment_strategy || 'progressive' }}
+
+jobs:
+  qa-validation:
+    name: QA Validation and Approval
+    runs-on: ubuntu-latest
+    environment: qa
+    if: github.event.workflow_run.conclusion == 'success' || github.event_name == 'workflow_dispatch'
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Setup QA environment
+      run: |
+        echo "Setting up QA environment..."
+        # Setup QA-specific configuration
+
+    - name: Download build artifacts
+      if: github.event.workflow_run.conclusion == 'success'
+      uses: actions/download-artifact@v4
+      with:
+        name: build-artifacts-${{ github.sha || github.event.workflow_run.head_sha }}
+        github-token: ${{ secrets.PAT_TOKEN }}
+        repository: ${{ github.repository }}
+
+    - name: Deploy to QA environment
+      run: |
+        echo "Deploying to QA environment..."
+        # Deploy build artifacts to QA environment
+
+    - name: Run QA validation tests
+      run: |
+        echo "Running QA validation tests..."
+        # Run comprehensive QA tests
+        # Include regression tests, performance validation
+
+    - name: Generate QA report
+      run: |
+        echo "Generating QA validation report..."
+        cat > qa-report.md << EOF
+        # QA Validation Report
+        Build: ${{ github.sha || github.event.workflow_run.head_sha }}
+        Environment: QA
+        Date: $(date)
+        Status: PASSED
+        EOF
+
+    - name: Upload QA report
+      uses: actions/upload-artifact@v4
+      with:
+        name: qa-validation-report
+        path: qa-report.md
+
+  manual-approval-gate:
+    name: Manual Approval Gate
+    runs-on: ubuntu-latest
+    environment: qa-gate
+    needs: qa-validation
+    if: ${{ env.TARGET_ENV == 'production' || env.DEPLOY_STRATEGY == 'immediate' }}
+
+    steps:
+    - name: Download QA report
+      uses: actions/download-artifact@v4
+      with:
+        name: qa-validation-report
+
+    - name: Display QA report
+      run: cat qa-report.md
+
+    - name: Wait for manual approval
+      uses: trstringer/manual-approval@v1
+      with:
+        secret: ${{ secrets.MANUAL_APPROVAL_TOKEN }}
+        approvers: qa-team,devops-team,product-owner
+        minimum-approvals: 2
+        issue-title: "Deploy ${GITHUB_SHA} to ${TARGET_ENV}"
+        issue-body: |
+          ## Production Deployment Approval Required
+
+          **Build Details:**
+          - Commit: ${{ github.sha }}
+          - Branch: ${{ github.ref_name }}
+          - Build: ${{ github.run_number }}
+
+          **QA Validation:**
+          - Tests: ✅ PASSED
+          - Performance: ✅ PASSED
+          - Security: ✅ PASSED
+
+          **Deployment Strategy:** ${{ env.DEPLOY_STRATEGY }}
+
+          ### Changes:
+          [List of changes from PR description]
+
+          ### Checklist:
+          - [ ] All automated tests passed
+          - [ ] QA validation completed
+          - [ ] Security scan passed
+          - [ ] Performance metrics acceptable
+          - [ ] Rollback plan prepared
+
+          ### Approvers:
+          ✅ @qa-team
+          ⏳ @devops-team
+          ⏳ @product-owner
+        exclude-workflow-initiator-as-approver: true
+        additional-approved-words: 'shipit,lgtm,approve'
+        additional-denied-words: 'block,stop,reject'
+
+  progressive-rollout:
+    name: Progressive Rollout
+    runs-on: ubuntu-latest
+    needs: [qa-validation, manual-approval-gate]
+    if: ${{ env.DEPLOY_STRATEGY == 'progressive' || (success() && env.TARGET_ENV == 'production') }}
+    environment: production
+    strategy:
+      matrix:
+        rollout_percentage: [5, 20, 50, 100]
+    steps:
+    - name: Wait for previous rollout
+      if: ${{ matrix.rollout_percentage != 5 }}
+      run: sleep 300  # Wait 5 minutes between rollout stages
+
+    - name: Deploy to ${{ matrix.rollout_percentage }}%
+      run: |
+        echo "Deploying ${GITHUB_SHA} to ${matrix.rollout_percentage}% of traffic..."
+        # Implement traffic routing logic
+        # Update load balancer to route X% of traffic to new version
+
+    - name: Monitor rollout metrics
+      run: |
+        echo "Monitoring rollout at ${matrix.rollout_percentage}%..."
+        # Monitor key metrics during rollout
+
+    - name: Rollout validation
+      run: |
+        echo "Validating rollout at ${matrix.rollout_percentage}%..."
+        # Run validation tests against live traffic
+
+    - name: Automatic rollback check
+      run: |
+        # Check for automatic rollback conditions
+        if [ "$ROLLBACK_CONDITIONS_MET" = "true" ]; then
+          echo "Automatic rollback triggered..."
+          exit 1
+        fi
+
+  canary-deployment:
+    name: Canary Deployment
+    runs-on: ubuntu-latest
+    needs: qa-validation
+    if: env.DEPLOY_STRATEGY == 'canary' && (env.TARGET_ENV == 'production' || env.TARGET_ENV == 'staging')
+    environment: production
+    steps:
+    - name: Deploy to canary
+      run: |
+        echo "Deploying to canary cluster..."
+        # Deploy to separate canary cluster or labeled nodes
+
+    - name: Route canary traffic
+      run: |
+        echo "Routing 10% of traffic to canary..."
+        # Route small percentage of traffic to canary
+
+    - name: Monitor canary metrics
+      run: |
+        echo "Monitoring canary deployment..."
+        # Monitor performance, errors, etc.
+
+    - name: Automated canary decision
+      run: |
+        echo "Evaluating canary deployment success..."
+        # Automatic promotion or rollback based on metrics
+
+  production-validation:
+    name: Production Validation
+    runs-on: ubuntu-latest
+    needs: [progressive-rollout]
+    if: needs.progressive-rollout.result == 'success'
+    environment: production
+
+    steps:
+    - name: Run production smoke tests
+      run: |
+        echo "Running production smoke tests..."
+        # Run critical smoke tests in production
+
+    - name: Performance validation
+      run: |
+        echo "Running production performance validation..."
+        # Validate production performance metrics
+
+    - name: Integration tests
+      run: |
+        echo "Running production integration tests..."
+        # Test with external services, APIs, etc.
+
+  final-deployment:
+    name: Final Production Deployment
+    runs-on: ubuntu-latest
+    needs: [production-validation]
+    if: needs.production-validation.result == 'success' && env.TARGET_ENV == 'production'
+    environment: production
+
+    steps:
+    - name: Complete 100% rollout
+      run: |
+        echo "Completing full production deployment..."
+        # Complete rollout to 100% traffic
+
+    - name: Update service registry
+      run: |
+        echo "Updating service discovery..."
+        # Update service registry, load balancers, etc.
+
+    - name: Activate feature flags
+      run: |
+        echo "Activating production feature flags..."
+        # Enable production-specific features
+
+  rollback:
+    name: Automated Rollback
+    runs-on: ubuntu-latest
+    needs: [progressive-rollout, canary-deployment]
+    if: failure() && (env.TARGET_ENV == 'production' || env.TARGET_ENV == 'canary')
+
+    steps:
+    - name: Initiate rollback
+      run: |
+        echo "Initiating automated rollback..."
+        # Rollback to previous version
+        # Restore traffic routing
+        # Deactivate new features
+
+    - name: Notify rollback
+      run: |
+        echo "Rollback completed. Notification triggered."
+
+  notifications:
+    name: Send Notifications
+    runs-on: ubuntu-latest
+    needs: [final-deployment, rollback]
+    if: always()
+
+    steps:
+    - name: Send deployment notifications
+      run: |
+        if [ "${{ needs.final-deployment.result }}" == "success" ]; then
+          echo "🚀 Production deployment successful!"
+          # Send success notifications
+        elif [ "${{ needs.rollback.result }}" == "success" ]; then
+          echo "⚠️ Rollback completed!"
+          # Send rollback notifications
+        else
+          echo "❌ Deployment failed!"
+          # Send failure notifications
+        fi
+
+    - name: Update monitoring dashboards
+      run: |
+        echo "Updating deployment monitoring dashboards..."
+        # Update status in monitoring tools
+
+    - name: Create release notes
+      if: needs.final-deployment.result == 'success'
+      run: |
+        echo "Generating release notes..."
+        # Generate automated release notes

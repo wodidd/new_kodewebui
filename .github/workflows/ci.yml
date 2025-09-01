@@ -1,0 +1,335 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main, develop ]
+  workflow_dispatch:
+
+env:
+  NODE_VERSION: '18.x'
+  TURBO_FORCE: true
+  TURBO_REMOTE_CACHE_DISABLED: false
+
+jobs:
+  test-backend:
+    name: Backend Tests
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [18.x, 20.x]
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ matrix.node-version }}
+        cache: 'npm'
+        cache-dependency-path: |
+          package-lock.json
+          packages/backend/package-lock.json
+
+    - name: Setup MongoDB
+      uses: supercharge/mongodb-github-action@1.10.0
+      with:
+        mongodb-version: '6.0'
+        mongodb-replica-set: test-rs
+
+    - name: Setup Redis
+      uses: supercharge/redis-github-action@1.7.0
+      with:
+        redis-version: 7
+
+    - name: Install root dependencies
+      run: npm ci
+
+    - name: Install backend dependencies
+      run: cd packages/backend && npm ci
+
+    - name: Run backend linting
+      run: cd packages/backend && npm run lint
+
+    - name: Run backend type checking
+      run: cd packages/backend && npx tsc --noEmit
+
+    - name: Run backend unit tests
+      run: cd packages/backend && npm run test
+      env:
+        NODE_ENV: test
+        MONGODB_URI: mongodb://localhost:27017/kodewebui-test
+        REDIS_URL: redis://localhost:6379
+        JWT_SECRET: test-jwt-secret-ci
+        PORT: 4005
+
+    - name: Run backend integration tests
+      run: cd packages/backend && npm run test:integration
+      env:
+        NODE_ENV: test
+        MONGODB_URI: mongodb://localhost:27017/kodewebui-test
+        REDIS_URL: redis://localhost:6379
+        JWT_SECRET: test-jwt-secret-ci
+        PORT: 4006
+
+    - name: Upload test results
+      uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: backend-test-results-${{ matrix.node-version }}
+        path: |
+          packages/backend/test-results/
+          packages/backend/coverage/
+
+  test-frontend:
+    name: Frontend Tests
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [18.x, 20.x]
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ matrix.node-version }}
+        cache: 'npm'
+        cache-dependency-path: packages/frontend/package-lock.json
+
+    - name: Install root dependencies
+      run: npm ci
+
+    - name: Install frontend dependencies
+      run: cd packages/frontend && npm ci
+
+    - name: Setup Playwright
+      run: cd packages/frontend && npx playwright install --with-deps
+
+    - name: Run frontend linting
+      run: cd packages/frontend && npm run lint
+
+    - name: Run frontend type checking
+      run: cd packages/frontend && npx tsc --noEmit
+
+    - name: Run frontend unit tests
+      run: cd packages/frontend && npm run test
+      env:
+        CI: true
+        NODE_ENV: test
+
+    - name: Build frontend for E2E tests
+      run: cd packages/frontend && npm run build
+
+    - name: Run E2E tests (headless)
+      run: cd packages/frontend && npm run test:e2e
+      env:
+        CI: true
+        TEST_BASE_URL: http://localhost:3000
+        NODE_ENV: test
+
+    - name: Upload test results
+      uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: frontend-test-results-${{ matrix.node-version }}
+        path: |
+          packages/frontend/test-results/
+          packages/frontend/playwright-report/
+          packages/frontend/coverage/
+
+    - name: Upload E2E screenshots on failure
+      uses: actions/upload-artifact@v4
+      if: failure()
+      with:
+        name: e2e-screenshots-${{ matrix.node-version }}
+        path: packages/frontend/test-results/
+
+  e2e-full-stack:
+    name: Full Stack E2E Tests
+    runs-on: ubuntu-latest
+    needs: [test-backend, test-frontend]
+
+    services:
+      mongodb:
+        image: mongo:6.0
+        ports:
+          - 27018:27017
+        options: >-
+          --health-cmd mongoadmin
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6380:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '18.x'
+        cache: 'npm'
+
+    - name: Install dependencies
+      run: npm ci && cd packages/frontend && npm ci && cd ../backend && npm ci
+
+    - name: Build backend
+      run: cd packages/backend && npm run build
+      env:
+        NODE_ENV: test
+
+    - name: Build frontend
+      run: cd packages/frontend && npm run build
+      env:
+        NODE_ENV: test
+        VITE_API_URL: http://localhost:4007
+
+    - name: Start backend
+      run: cd packages/backend && npm start &
+      env:
+        NODE_ENV: test
+        MONGODB_URI: mongodb://localhost:27018/kodewebui-e2e
+        REDIS_URL: redis://localhost:6380
+        JWT_SECRET: e2e-jwt-secret
+        PORT: 4007
+        MCP_ENABLED: false  # Disable MCP in E2E for simplicity
+
+    - name: Start frontend
+      run: cd packages/frontend && npm run preview --port 3001 &
+      env:
+        PORT: 3001
+
+    - name: Wait for services
+      run: |
+        timeout 60 bash -c 'until curl -f http://localhost:4007/health; do sleep 2; done'
+        timeout 60 bash -c 'until curl -f http://localhost:3001; do sleep 2; done'
+
+    - name: Run full stack E2E tests
+      run: cd packages/frontend && npm run test:e2e
+      env:
+        CI: true
+        TEST_BASE_URL: http://localhost:3001
+        API_BASE_URL: http://localhost:4007
+
+    - name: Upload full stack test results
+      uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: full-stack-e2e-results
+        path: |
+          packages/frontend/test-results/
+          packages/frontend/playwright-report/
+
+  performance-test:
+    name: Performance Tests
+    runs-on: ubuntu-latest
+    needs: [test-backend]
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '18.x'
+        cache: 'npm'
+
+    - name: Run backend performance tests
+      run: cd packages/backend && npm run test:performance
+      env:
+        NODE_ENV: test
+        MONGODB_URI: mongodb://localhost:27017/kodewebui-perf
+        REDIS_URL: redis://localhost:6379
+
+    - name: Upload performance results
+      uses: actions/upload-artifact@v4
+      with:
+        name: performance-results
+        path: packages/backend/performance-results/
+
+  security-test:
+    name: Security Tests
+    runs-on: ubuntu-latest
+    needs: [test-backend]
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Run dependency vulnerability scan
+      uses: github/super-linter/slim@v5
+      env:
+        VALIDATE_ALL_CODEBASE: false
+        VALIDATE_JAVASCRIPT_ES: true
+        VALIDATE_TYPESCRIPT_ES: true
+        VALIDATE_JSON: true
+
+    - name: Run backend security tests
+      run: cd packages/backend && npm run test:security
+      env:
+        NODE_ENV: test
+
+  build-and-deploy:
+    name: Build and Deploy
+    runs-on: ubuntu-latest
+    needs: [test-backend, test-frontend, e2e-full-stack, performance-test, security-test]
+    if: github.ref == 'refs/heads/main'
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '18.x'
+        cache: 'npm'
+
+    - name: Install dependencies
+      run: npm ci
+
+    - name: Build all packages
+      run: npm run build
+
+    - name: Run security audit
+      run: npm audit --audit-level=moderate
+
+    - name: Generate deployment artifacts
+      run: |
+        mkdir -p dist
+        # Copy built backend
+        cp -r packages/backend/dist/* dist/backend/
+        # Copy built frontend
+        cp -r packages/frontend/dist/* dist/frontend/
+        # Create deployment manifest
+        echo "{\"version\":\"${GITHUB_SHA}\",\"build\":\"${GITHUB_RUN_NUMBER}\",\"timestamp\":\"$(date -u +"%Y-%m-%dT%H:%M:%SZ")\"}" > dist/manifest.json
+
+    - name: Upload artifacts
+      uses: actions/upload-artifact@v4
+      with:
+        name: deployment-artifacts
+        path: dist/
+
+    # Deployment steps would be added here based on your infrastructure
+    # - name: Deploy to staging
+    #   run: # deployment commands
+    # - name: Run smoke tests
+    #   run: # quick verification tests

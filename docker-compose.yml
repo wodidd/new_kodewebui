@@ -1,0 +1,177 @@
+version: '3.8'
+
+# ========================================
+# KodeWebUI 生产环境 Docker Compose 配置
+# ========================================
+
+services:
+  # ------------------- Nginx 反向代理 -------------------
+  nginx:
+    build:
+      context: ./docker/nginx
+      dockerfile: Dockerfile
+    container_name: kodewebui-nginx
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    depends_on:
+      - frontend
+      - backend
+    networks:
+      - kodewebui-network
+    volumes:
+      - nginx_logs:/var/log/nginx
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost/health.html"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.nginx.rule=Host(`yourdomain.com`)"
+      - "traefik.http.routers.nginx.entrypoints=websecure"
+      - "traefik.http.routers.nginx.tls.certresolver=letsencrypt"
+      - "traefik.http.services.nginx.loadbalancer.server.port=80"
+
+  # ------------------- 前端应用 -------------------
+  frontend:
+    build:
+      context: ./packages/frontend
+      dockerfile: Dockerfile
+    container_name: kodewebui-frontend
+    restart: unless-stopped
+    depends_on:
+      - backend
+    networks:
+      - kodewebui-network
+    environment:
+      - NODE_ENV=production
+      - API_BASE_URL=http://backend:4000/api
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    labels:
+      - "traefik.enable=false"  # Frontend served through nginx
+
+  # ------------------- 后端应用 -------------------
+  backend:
+    build:
+      context: ./packages/backend
+      dockerfile: Dockerfile
+    container_name: kodewebui-backend
+    restart: unless-stopped
+    depends_on:
+      - mongodb
+      - redis
+    networks:
+      - kodewebui-network
+    env_file:
+      - ./packages/backend/.env.production
+    volumes:
+      - ./packages/backend/uploads:/app/uploads
+      - backend_logs:/app/logs
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:4000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    environment:
+      - NODE_ENV=production
+      - PORT=4000
+      - MONGODB_URI=mongodb://mongodb:27017/kodewebui
+      - REDIS_URL=redis://redis:6379
+    labels:
+      - "traefik.enable=false"  # Backend served through nginx
+
+  # ------------------- MongoDB 数据库 -------------------
+  mongodb:
+    image: mongo:7-jammy
+    container_name: kodewebui-mongodb
+    restart: unless-stopped
+    networks:
+      - kodewebui-network
+    environment:
+      - MONGO_INITDB_ROOT_USERNAME=kodewebui_admin
+      - MONGO_INITDB_ROOT_PASSWORD=your-secure-mongodb-admin-password
+      - MONGO_INITDB_DATABASE=kodewebui
+    volumes:
+      - mongodb_data:/data/db
+      - ./docker/mongo/init.js:/docker-entrypoint-initdb.d/init.js:ro
+    ports:
+      - "127.0.0.1:27017:27017"  # Only expose on localhost for security
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ismaster')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    command: --auth --bind_ip_all
+
+  # ------------------- Redis 缓存 -------------------
+  redis:
+    image: redis:7-alpine
+    container_name: kodewebui-redis
+    restart: unless-stopped
+    networks:
+      - kodewebui-network
+    command: redis-server --requirepass your-redis-password-here --appendonly yes
+    volumes:
+      - redis_data:/data
+    ports:
+      - "127.0.0.1:6379:6379"  # Only expose on localhost for security
+    healthcheck:
+      test: ["CMD", "redis-cli", "--raw", "incr", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  # ------------------- 可选：监控服务 -------------------
+  # prometheus:
+  #   image: prom/prometheus:latest
+  #   container_name: kodewebui-prometheus
+  #   restart: unless-stopped
+  #   ports:
+  #     - "9090:9090"
+  #   volumes:
+  #     - ./docker/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+  #     - prometheus_data:/prometheus
+  #   networks:
+  #     - kodewebui-network
+
+# ------------------- 网络配置 -------------------
+networks:
+  kodewebui-network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
+
+# ------------------- 卷配置 -------------------
+volumes:
+  mongodb_data:
+    driver: local
+  redis_data:
+    driver: local
+  nginx_logs:
+    driver: local
+  backend_logs:
+    driver: local
+  # prometheus_data:
+  #   driver: local
+
+# ========================================
+# 部署说明：
+# ========================================
+# 1. 配置域名和SSL证书
+# 2. 设置正确的环境变量
+# 3. 运行部署检查脚本
+# 4. 启动服务：docker-compose up -d
+# 5. 验证所有服务健康状态
+# ========================================

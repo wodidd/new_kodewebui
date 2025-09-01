@@ -1,0 +1,22 @@
+# Code Owners
+# This file defines who owns and should review code changes
+
+# Global owners
+* @kodewebui/maintainers
+
+# Backend code
+packages/backend/ @kodewebui/backend-team
+
+# Frontend code
+packages/frontend/ @kodewebui/frontend-team
+
+# Shared packages
+packages/shared/ @kodewebui/backend-team @kodewebui/frontend-team
+
+# Infrastructure and deployment
+.github/ @kodewebui/devops-team
+docker/ @kodewebui/devops-team
+
+# Documentation
+*.md @kodewebui/docs-team
+new_kodewebui_development_docs/ @kodewebui/docs-team
